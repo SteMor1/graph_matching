@@ -157,7 +157,9 @@ class GraphMatchingNode(Node):
         # ### Match
         room_ids = list(self.gm.graphs[graph["name"]].filter_graph_by_node_types("Finite Room").get_nodes_ids())
         self.get_logger().info(f"Number of rooms: {len(room_ids)}, IDs: {room_ids}")
-        if graph["name"] == "Online" and len(room_ids)>=2:
+        if graph["name"] == "Online" and len(room_ids)>=2 and "Prior" not in self.gm.graphs:
+            self.get_logger().warn("No Prior (A-graph) received yet: skipping the match")
+        elif graph["name"] == "Online" and len(room_ids)>=2:
             self.get_logger().info(f"Starting match!")
             # prior_room_nodes = list(self.gm.graphs['Prior'].filter_graph_by_node_attributes({'type': 'Finite Room'}).get_nodes_ids())
             # self.gm.graphs["Prior"].remove_nodes(["58", "57", "56", "55", "54", "53", "52"])
