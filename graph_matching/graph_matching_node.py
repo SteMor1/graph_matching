@@ -55,6 +55,7 @@ from situational_graphs_wrapper.GraphWrapper import GraphWrapper
 
 from .GraphMatcher import GraphMatcher
 from .utils import plane_4_params_to_6_params
+from .match_ambiguity import alternatives as match_alternatives
 class GraphMatchingNode(Node):
 
     def __init__(self):
@@ -77,6 +78,9 @@ class GraphMatchingNode(Node):
         self.graph_subscription = self.create_subscription(GraphMsg,'graph_matching/graphs', self.graph_callback, 0)
         # Room matches chosen by the operator for an ambiguous case (origin = prior room, target = online room)
         self.operator_match_subscription = self.create_subscription(MatchMsg, 'graph_matching/operator_match', self.operator_match_callback, 10)
+        # The room pairs of a unique match found while an ambiguous-match question was open: the symmetry
+        # is resolved, the bridge withdraws the question (origin = prior room, target = online room).
+        self.symmetry_resolved_publisher = self.create_publisher(MatchMsg, 'graph_matching/symmetry_resolved', 10)
         self.unique_match_publisher = self.create_publisher(MatchMsg, 'graph_matching/unique_match', 10)
         # self.best_match_publisher = self.create_publisher(MatchMsg, 'graph_matching/best_match', 10)
         self.unique_match_visualization_inc_publisher = self.create_publisher(MarkerArrayMsg, 'graph_matching/unique_match_visualization/incremental', 10)
@@ -84,6 +88,10 @@ class GraphMatchingNode(Node):
         self.unique_match_visualization_dev_publisher = self.create_publisher(MarkerArrayMsg, 'graph_matching/unique_match_visualization/dev', 10)
         self.ambiguous_match_publisher = self.create_publisher(AmbiguousRoomMatchMsg, 'graph_matching/ambigous_match', 10)
         self._published_ambiguous_sigs = set()  # signatures of ambiguous cases already published, to avoid resending the same one
+        self._amb_graphs = {}      # graph name -> (rooms, planes, edges) as received, for the plan-ambiguity check
+        # online rooms of the ambiguous match the operator is being asked about (None: no question open)
+        self._amb_open = None
+        self._localized = False    # True once a unique match (matcher's or operator's) has been published
         # self.symmetry_match_1_visualization_publisher = self.create_publisher(MarkerArrayMsg, 'graph_matching/symmetry_match_1_visualization', 10)
         # self.symmetry_match_1_visualization_publisher = self.create_publisher(MarkerArrayMsg, 'graph_matching/symmetry_match_2_visualization', 10)
         # self.symmetry_match_1_visualization_publisher = self.create_publisher(MarkerArrayMsg, 'graph_matching/symmetry_match_3_visualization', 10)
@@ -94,6 +102,7 @@ class GraphMatchingNode(Node):
     def graph_callback(self, msg):
         self.get_logger().info('Incoming graph with name {}'.format(msg.name))
         graph = {"name" : msg.name}
+        self._amb_graphs[msg.name] = self._amb_graph_from_msg(msg)
         self.gm.set_parameters(self.params)
         nodes = []
         for node_msg in msg.nodes:
@@ -157,12 +166,25 @@ class GraphMatchingNode(Node):
         # ### Match
         room_ids = list(self.gm.graphs[graph["name"]].filter_graph_by_node_types("Finite Room").get_nodes_ids())
         self.get_logger().info(f"Number of rooms: {len(room_ids)}, IDs: {room_ids}")
-        if graph["name"] == "Online" and len(room_ids)>=2:
+        if graph["name"] == "Online" and len(room_ids)>=2 and "Prior" not in self.gm.graphs:
+            self.get_logger().warn("No Prior (A-graph) received yet: skipping the match")
+        elif graph["name"] == "Online" and len(room_ids)>=2:
             self.get_logger().info(f"Starting match!")
             # prior_room_nodes = list(self.gm.graphs['Prior'].filter_graph_by_node_attributes({'type': 'Finite Room'}).get_nodes_ids())
             # self.gm.graphs["Prior"].remove_nodes(["58", "57", "56", "55", "54", "53", "52"])
             ### ROOM NODES IN A-GRAPH: 51, 52, 53, 54, 55, 56, 57, 58
+            stored_before = None if self._localized else copy.deepcopy(self.gm.stored_match_graph)
             success, matches, matches_full, matches_dev = self.gm.match("Prior", "Online", add_deviations=True)
+            # Before the first match the robot does not know where it is, and a few rooms can fit the plan in
+            # more than one way (two rooms swapped by a 180 deg symmetry fit equally well). The matcher then
+            # finds one of the fits and would publish it as unique. If the plan admits another assignment of
+            # the same online rooms, the match is not stored and the operator chooses (ambiguous match).
+            if success and len(matches) == 1 and not self._localized:
+                alts = self._prior_alternatives(matches[0])
+                if alts:
+                    self.gm.stored_match_graph = stored_before
+                    self._publish_prior_ambiguity(matches[0], alts)
+                    return
             # self.get_logger().info(f"DBG success: {success}")
             # self.get_logger().info(f"DBG matches: {matches}")
             # self.get_logger().info(f"DBG matches_full: {matches_full}")
@@ -199,6 +221,7 @@ class GraphMatchingNode(Node):
                             )
                         )
                         self.ambiguous_match_publisher.publish(ambiguous_match_msg)
+                        self._amb_open = sorted(r.online_room_id for r in ambiguous_match_msg.ambiguous_rooms)
 
             if not success or len(matches) == 0:
                 self.get_logger().info("MATCH FAILED: no consistent match found for this graph")
@@ -209,6 +232,16 @@ class GraphMatchingNode(Node):
                     "UNIQUE MATCH: publishing {} pairs on graph_matching/unique_match".format(len(matches[0]))
                 )
                 self.unique_match_publisher.publish(unique_match_msg)
+                self._localized = True
+                if self._amb_open:
+                    # The online graph grew (e.g. a new room) and the rooms now fit the plan one way only:
+                    # the open question is moot.
+                    rooms = [p for p in matches[0] if p["origin_node_attrs"]["type"] == "Finite Room"]
+                    self.get_logger().info(
+                        f"SYMMETRY RESOLVED: unique match {[(p['origin_node'], p['target_node']) for p in rooms]} "
+                        f"(prior, online) while online rooms {self._amb_open} were asked: question withdrawn")
+                    self.symmetry_resolved_publisher.publish(self.generate_match_msg(rooms))
+                    self._amb_open = None
                 unique_match_visualization_inc_msg = self.generate_match_visualization_msg(matches[0])
                 self.unique_match_visualization_inc_publisher.publish(unique_match_visualization_inc_msg)
                 unique_match_visualization_full_msg = self.generate_match_visualization_msg(matches_full[0])
@@ -222,9 +255,15 @@ class GraphMatchingNode(Node):
         """The rooms chosen by the operator are taken as a unique match: the matcher associates their
         walls, stores it and publishes it on graph_matching/unique_match like one of its own."""
         pairs = [(edge.origin_node, edge.target_node) for edge in msg.edges]  # non-room pairs are skipped by the matcher
+        self._amb_open = None  # the operator answered
         self.get_logger().info(f"OPERATOR MATCH received (prior, online): {pairs}")
         if not pairs or "Prior" not in self.gm.graphs or "Online" not in self.gm.graphs:
             self.get_logger().warn("OPERATOR MATCH: no rooms or graphs not received yet, ignored")
+            return
+        priors, onlines = [p for p, _ in pairs], [o for _, o in pairs]
+        if len(set(priors)) < len(priors) or len(set(onlines)) < len(onlines):
+            # one plan room per online room: no rigid placement puts two rooms on one centre
+            self.get_logger().warn(f"OPERATOR MATCH rejected: a room appears in more than one pair {pairs}")
             return
         self.gm.set_parameters(self.params)
         match, match_full = self.gm.add_operator_match("Prior", "Online", pairs)
@@ -235,6 +274,7 @@ class GraphMatchingNode(Node):
         self.get_logger().info(
             f"UNIQUE MATCH (operator): publishing {len(match) - n_walls} rooms and {n_walls} walls on graph_matching/unique_match")
         self.unique_match_publisher.publish(self.generate_match_msg(match))
+        self._localized = True
         self.unique_match_visualization_inc_publisher.publish(self.generate_match_visualization_msg(match))
         if match_full:
             self.unique_match_visualization_full_publisher.publish(self.generate_match_visualization_msg(match_full[0]))
@@ -367,6 +407,66 @@ class GraphMatchingNode(Node):
 
         return match_msg
 
+
+    @staticmethod
+    def _amb_graph_from_msg(msg):
+        """Rooms {id: (x, y)}, wall planes {id: (nx, ny, nz, d)} and edges of a graph message."""
+        rooms, planes = {}, {}
+        for n in msg.nodes:
+            geo = next((list(a.fl_value) for a in n.attributes if a.name == "Geometric_info"), None)
+            if not geo:
+                continue
+            if n.type == "Finite Room" and len(geo) >= 2:
+                rooms[n.id] = (geo[0], geo[1])
+            elif n.type == "Plane" and len(geo) == 4:
+                planes[n.id] = tuple(geo)
+        return rooms, planes, [(e.origin_node, e.target_node) for e in msg.edges]
+
+    def _prior_alternatives(self, match):
+        """Other assignments of the matched online rooms to plan rooms that fit the room centres and
+        the room shapes as well (see match_ambiguity.alternatives). [] if the match is not ambiguous."""
+        cfg = self.params.get("match_ambiguity", {})
+        if not cfg.get("enabled", True) or "Prior" not in self._amb_graphs or "Online" not in self._amb_graphs:
+            return []
+        pairs = [(int(p["origin_node"]), int(p["target_node"])) for p in match
+                 if p["origin_node_attrs"]["type"] == "Finite Room"]
+        try:
+            alts = match_alternatives(pairs, self._amb_graphs["Online"], self._amb_graphs["Prior"],
+                                      centre_tol=cfg.get("centre_tol", 0.5), size_tol=cfg.get("size_tol", 0.75),
+                                      max_rooms=cfg.get("max_rooms", 3))
+        except Exception as e:
+            self.get_logger().warn(f"PLAN AMBIGUITY check failed ({e}): match kept as unique")
+            return []
+        if alts:
+            self.get_logger().info(f"PLAN AMBIGUITY: match {pairs} (prior, online) also fits as {alts}")
+        return alts
+
+    def _publish_prior_ambiguity(self, match, alts):
+        """Every online room of the match with all its plan candidates, as an ambiguous match."""
+        cand = {}
+        for p in match:
+            if p["origin_node_attrs"]["type"] == "Finite Room":
+                cand.setdefault(int(p["target_node"]), set()).add(int(p["origin_node"]))
+        for alt in alts:
+            for prior_id, online_id in alt:
+                cand.setdefault(online_id, set()).add(prior_id)
+        sig = frozenset((o, frozenset(ps)) for o, ps in cand.items())
+        if sig in self._published_ambiguous_sigs:
+            self.get_logger().info("AMBIGUOUS ROOM MATCH (plan symmetry): already published this case, skipping")
+            return
+        self._published_ambiguous_sigs.add(sig)
+        msg = AmbiguousRoomMatchMsg()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "map"
+        for online_id, prior_ids in sorted(cand.items()):
+            room = AmbiguousRoomMsg()
+            room.online_room_id = online_id
+            room.prior_candidate_ids = sorted(prior_ids)
+            msg.ambiguous_rooms.append(room)
+        self.get_logger().info("AMBIGUOUS ROOM MATCH (plan symmetry): {}".format(
+            [(o, sorted(ps)) for o, ps in sorted(cand.items())]))
+        self.ambiguous_match_publisher.publish(msg)
+        self._amb_open = sorted(cand)
 
     def generate_ambiguous_match_msg(self, matches):
         # online room (observed) -> set of prior rooms it could be, across all symmetries.
