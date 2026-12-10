@@ -244,6 +244,11 @@ class GraphMatchingNode(Node):
         if not pairs or "Prior" not in self.gm.graphs or "Online" not in self.gm.graphs:
             self.get_logger().warn("OPERATOR MATCH: no rooms or graphs not received yet, ignored")
             return
+        priors, onlines = [p for p, _ in pairs], [o for _, o in pairs]
+        if len(set(priors)) < len(priors) or len(set(onlines)) < len(onlines):
+            # one plan room per online room: no rigid placement puts two rooms on one centre
+            self.get_logger().warn(f"OPERATOR MATCH rejected: a room appears in more than one pair {pairs}")
+            return
         self.gm.set_parameters(self.params)
         match, match_full = self.gm.add_operator_match("Prior", "Online", pairs)
         if not match:
